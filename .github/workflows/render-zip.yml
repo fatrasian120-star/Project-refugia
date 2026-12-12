@@ -1,0 +1,91 @@
+# Render video penuh dari ZIP yang Anda unggah ke repo (workflow ini membuka zip-nya sendiri di GitHub).
+# Pakai: Actions > "render-zip" > Run workflow.  Hasil: Artifacts > video-full / video-preview.
+name: render-zip
+on:
+  workflow_dispatch:
+    inputs:
+      zip:     { description: "Nama file zip di root repo (kosongkan = zip pertama yang ada)", default: "cerita-engine-github-render.zip" }
+      cerita:  { description: "Folder cerita di dalam zip", default: "stories/003-refugia" }
+      mode:    { description: "full = 1080x1920 | preview = kecil & cepat", type: choice, options: [full, preview], default: full }
+      shard:   { description: "Jumlah job paralel (maks 20)", default: "15" }
+
+env:
+  ZIP_INPUT: ${{ inputs.zip }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Buka zip
+        run: |
+          ZIP="$ZIP_INPUT"; [ -f "$ZIP" ] || ZIP="$(ls ./*.zip | head -1)"
+          echo "zip: $ZIP"; rm -rf _unz app; mkdir _unz; unzip -q "$ZIP" -d _unz
+          D="$(dirname "$(find _unz -name tools_ci.py -print -quit)")"; mv "$D" app; ls app
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install numpy pillow
+      - id: p
+        working-directory: app
+        run: python tools_ci.py plan "${{ inputs.cerita }}" work ${{ inputs.shard }}
+      - uses: actions/upload-artifact@v4
+        with: { name: plan, path: app/work/, retention-days: 3 }
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Buka zip
+        run: |
+          ZIP="$ZIP_INPUT"; [ -f "$ZIP" ] || ZIP="$(ls ./*.zip | head -1)"
+          rm -rf _unz app; mkdir _unz; unzip -q "$ZIP" -d _unz
+          D="$(dirname "$(find _unz -name tools_ci.py -print -quit)")"; mv "$D" app
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - working-directory: app
+        run: npm install --no-audit --no-fund && npx playwright install --with-deps chromium
+      - uses: actions/download-artifact@v4
+        with: { name: plan, path: app/work }
+      - name: Render scene ${{ matrix.shard.a }}-${{ matrix.shard.b }} (${{ matrix.shard.frame }} frame)
+        working-directory: app
+        env:
+          PREVIEW: ${{ inputs.mode == 'preview' && '1' || '' }}
+        run: node web/render.js video work/sb.json "work/chunk_$(printf %02d ${{ matrix.shard.i }}).mp4" ${{ matrix.shard.a }} ${{ matrix.shard.b }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.shard.i }}
+          path: app/work/chunk_*.mp4
+          retention-days: 3
+
+  finish:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Buka zip
+        run: |
+          ZIP="$ZIP_INPUT"; [ -f "$ZIP" ] || ZIP="$(ls ./*.zip | head -1)"
+          rm -rf _unz app; mkdir _unz; unzip -q "$ZIP" -d _unz
+          D="$(dirname "$(find _unz -name tools_ci.py -print -quit)")"; mv "$D" app
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - uses: actions/download-artifact@v4
+        with: { name: plan, path: app/work }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "chunk-*", path: app/work, merge-multiple: true }
+      - working-directory: app
+        run: bash ci_finish.sh work out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-${{ inputs.mode }}
+          path: app/out/
+          retention-days: 14
